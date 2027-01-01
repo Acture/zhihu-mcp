@@ -2,27 +2,32 @@
 """MCP server for Zhihu — exposes tools for AI agents to interact with Zhihu.
 
 Usage:
-    python3 mcp_server.py          # Run as MCP server (stdio)
-    python3 mcp_server.py --test   # Run built-in self-tests
+    zhihu-mcp          # stdio
+    zhihu-mcp --test   # Run live self-tests
 """
 
+import argparse
 import asyncio
 import json
 import logging
 import os
-import sys
 import time
+from collections.abc import Awaitable
 from datetime import datetime, timedelta
+from functools import cached_property
 from pathlib import Path
-from typing import Optional
-
-_project_dir = Path(__file__).parent.resolve()
-os.chdir(_project_dir)
-
-if sys.platform == "darwin":
-    os.environ.setdefault("TMPDIR", "/tmp")
+from typing import TYPE_CHECKING
 
 from mcp.server.fastmcp import FastMCP
+
+from zhihu_mcp.config import Config, config_file, load_config, state_dir
+from zhihu_mcp.cookies import CookieManager
+from zhihu_mcp.scraper import ZhihuScraper, validate_comment_url
+from zhihu_mcp.storage import Database
+
+if TYPE_CHECKING:
+    from zhihu_mcp.backend.pinchtab import PinchtabScraper
+    from zhihu_mcp.browser import BrowserManager
 
 logger = logging.getLogger(__name__)
 
@@ -45,73 +50,72 @@ mcp = FastMCP(
 # Shared state
 # ---------------------------------------------------------------------------
 
+
 class _State:
     """Lazy-initialized shared state for browser and DB."""
 
-    def __init__(self):
-        self._browser = None
-        self._scraper = None
-        self._db = None
-        self._initialized = False
+    def __init__(self) -> None:
+        self._browser: BrowserManager | None = None
+        self._scraper: ZhihuScraper | PinchtabScraper | None = None
+        self._db: Database | None = None
+
+    @cached_property
+    def config(self) -> Config:
+        return load_config()
 
     @property
-    def db(self):
+    def db(self) -> Database:
         if self._db is None:
-            from zhihu_mcp.storage import Database
-            self._db = Database()
+            self._db = Database(str(state_dir() / "zhihu_activities.db"))
         return self._db
 
-    async def ensure_browser(self):
-        if self._initialized:
+    async def ensure_browser(self) -> "ZhihuScraper | PinchtabScraper":
+        if isinstance(self._scraper, ZhihuScraper) and self._scraper.page.is_closed():
+            await self.reset_browser(headless=True)
+        if self._scraper is not None:
             return self._scraper
 
-        from zhihu_mcp.config import load_config
-
-        app_config = load_config()
-        is_headless = os.environ.get("HEADLESS", "true").lower() == "true"
-
-        if app_config.browser.use_pinchtab:
+        config = self.config.browser
+        if config.use_pinchtab:
             from zhihu_mcp.backend.pinchtab import PinchtabScraper
 
             self._scraper = PinchtabScraper(
-                app_config.browser.pinchtab_url,
-                app_config.browser.pinchtab_profile,
-                headless=is_headless,
+                config.pinchtab_url, config.pinchtab_profile, headless=config.headless
             )
-            self._initialized = True
             logger.info("Pinchtab scraper initialized for MCP server")
             return self._scraper
 
         from zhihu_mcp.browser import BrowserManager
-        from zhihu_mcp.config import BrowserConfig
-        from zhihu_mcp.scraper import ZhihuScraper
 
-        config = BrowserConfig(
-            headless=is_headless,
-            chrome_cookie_extraction=app_config.browser.chrome_cookie_extraction,
-            user_data_dir=str(_project_dir / "zhihu-profile"),
-            stealth_level=app_config.browser.stealth_level,
-        )
-        self._browser = BrowserManager(config, cookies_path=app_config.cookies_path)
-        await self._browser.start()
-
-        page = await self._browser.new_page()
-        await self._browser.warmup_session(page)
-        self._scraper = ZhihuScraper(page)
-        self._initialized = True
+        self._browser = BrowserManager(config, cookies_path=self.config.cookies_path)
+        try:
+            await self._browser.start()
+            page = await self._browser.new_page()
+            await self._browser.warmup_session(page)
+            self._scraper = ZhihuScraper(page)
+        finally:
+            if self._scraper is None:
+                await self.reset_browser(headless=config.headless)
         logger.info("Playwright browser initialized for MCP server")
         return self._scraper
 
-    async def save_cookies(self):
+    async def save_cookies(self) -> None:
         if self._browser:
             await self._browser.save_cookies()
 
-    async def shutdown(self):
+    async def reset_browser(self, *, headless: bool) -> None:
         if self._browser:
             await self._browser.close()
-            self._initialized = False
-            self._browser = None
-            self._scraper = None
+        self._browser = None
+        self._scraper = None
+        self.config.browser.headless = headless
+
+    async def shutdown(self) -> None:
+        if self._browser:
+            await self.reset_browser(headless=True)
+        if self._db:
+            self._db.close()
+            self._db = None
 
 
 state = _State()
@@ -120,6 +124,7 @@ state = _State()
 # ---------------------------------------------------------------------------
 # Tools
 # ---------------------------------------------------------------------------
+
 
 @mcp.tool()
 async def get_activities(user: str, count: int = 10) -> str:
@@ -133,7 +138,9 @@ async def get_activities(user: str, count: int = 10) -> str:
 
     try:
         scraper = await state.ensure_browser()
-        activities = await scraper.fetch_activities(user, scroll_count=max(1, count // 5))
+        activities = await scraper.fetch_activities(
+            user, scroll_count=max(1, count // 5)
+        )
         await state.save_cookies()
 
         db = state.db
@@ -141,8 +148,12 @@ async def get_activities(user: str, count: int = 10) -> str:
         for a in activities:
             if not db.is_seen(a.unique_id):
                 db.add_activity(
-                    a.unique_id, a.title, a.link,
-                    a.summary, a.author, a.time.isoformat(),
+                    a.unique_id,
+                    a.title,
+                    a.link,
+                    a.summary,
+                    a.author,
+                    a.time.isoformat(),
                 )
                 new_count += 1
 
@@ -157,20 +168,24 @@ async def get_activities(user: str, count: int = 10) -> str:
             for a in activities[:count]
         ]
 
-        return json.dumps({
-            "user": user,
-            "fetched": len(results),
-            "new_to_db": new_count,
-            "activities": results,
-        }, ensure_ascii=False, indent=2)
+        return json.dumps(
+            {
+                "user": user,
+                "fetched": len(results),
+                "new_to_db": new_count,
+                "activities": results,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
 
     except Exception as e:
-        logger.error(f"Failed to fetch activities for {user}: {e}")
+        logger.exception("Failed to fetch activities")
         return json.dumps({"error": repr(e), "user": user})
 
 
 @mcp.tool()
-async def get_new_since(hours: int = 24, user: Optional[str] = None) -> str:
+async def get_new_since(hours: int = 24, user: str | None = None) -> str:
     """Query the database for activities captured in the last N hours.
 
     This does NOT scrape Zhihu — it returns previously stored results.
@@ -181,7 +196,7 @@ async def get_new_since(hours: int = 24, user: Optional[str] = None) -> str:
     """
     db = state.db
     all_activities = db.get_recent_activities(author=user, limit=100)
-    cutoff = datetime.now() - timedelta(hours=hours)
+    cutoff = datetime.now().astimezone().replace(tzinfo=None) - timedelta(hours=hours)
     recent = [a for a in all_activities if a.created_at >= cutoff]
 
     results = [
@@ -196,12 +211,16 @@ async def get_new_since(hours: int = 24, user: Optional[str] = None) -> str:
         for a in recent
     ]
 
-    return json.dumps({
-        "hours": hours,
-        "user_filter": user,
-        "count": len(results),
-        "activities": results,
-    }, ensure_ascii=False, indent=2)
+    return json.dumps(
+        {
+            "hours": hours,
+            "user_filter": user,
+            "count": len(results),
+            "activities": results,
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
 
 
 @mcp.tool()
@@ -222,25 +241,27 @@ async def get_db_stats() -> str:
     row = cursor.fetchone()
     last_capture = row[0] if row else "never"
 
-    return json.dumps({
-        **stats,
-        "last_capture": last_capture,
-        "authors": authors,
-    }, ensure_ascii=False, indent=2)
+    return json.dumps(
+        {
+            **stats,
+            "last_capture": last_capture,
+            "authors": authors,
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
 
 
 @mcp.tool()
 async def cookie_status() -> str:
     """Check if cookies are valid by visiting Zhihu and checking login status."""
-    from zhihu_mcp.cookies import CookieManager
-
-    mgr = CookieManager()
+    mgr = CookieManager(state.config.cookies_path)
     result = mgr.get_status()
     result["login_verified"] = False
 
     try:
         scraper = await state.ensure_browser()
-        if hasattr(scraper, "page") and scraper.page:
+        if isinstance(scraper, ZhihuScraper):
             # Playwright path: can visit page directly
             await scraper.page.goto(
                 "https://www.zhihu.com", wait_until="networkidle", timeout=30000
@@ -254,6 +275,7 @@ async def cookie_status() -> str:
             result["backend"] = "pinchtab"
             result["login_verified"] = bool(mgr.load())
     except Exception as e:
+        logger.debug("Login check failed", exc_info=True)
         result["login_error"] = str(e)
 
     return json.dumps(result, ensure_ascii=False, indent=2)
@@ -262,6 +284,7 @@ async def cookie_status() -> str:
 # ---------------------------------------------------------------------------
 # P2.1 — Content search & browsing
 # ---------------------------------------------------------------------------
+
 
 @mcp.tool()
 async def search_content(
@@ -281,14 +304,23 @@ async def search_content(
     count = min(max(count, 1), 20)
     try:
         scraper = await state.ensure_browser()
-        results = await scraper.search(keyword, sort=sort, content_type=content_type, count=count)
+        results = await scraper.search(
+            keyword, sort=sort, content_type=content_type, count=count
+        )
         await state.save_cookies()
-        return json.dumps({
-            "keyword": keyword, "sort": sort, "content_type": content_type,
-            "count": len(results), "results": results,
-        }, ensure_ascii=False, indent=2)
+        return json.dumps(
+            {
+                "keyword": keyword,
+                "sort": sort,
+                "content_type": content_type,
+                "count": len(results),
+                "results": results,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
     except Exception as e:
-        logger.error(f"Search failed: {e}")
+        logger.exception("Search failed")
         return json.dumps({"error": repr(e), "keyword": keyword})
 
 
@@ -305,7 +337,7 @@ async def get_question_detail(question_id: str) -> str:
         await state.save_cookies()
         return json.dumps(detail, ensure_ascii=False, indent=2)
     except Exception as e:
-        logger.error(f"get_question_detail failed: {e}")
+        logger.exception("get_question_detail failed")
         return json.dumps({"error": repr(e), "question_id": question_id})
 
 
@@ -323,8 +355,10 @@ async def get_answer_detail(question_id: str, answer_id: str) -> str:
         await state.save_cookies()
         return json.dumps(detail, ensure_ascii=False, indent=2)
     except Exception as e:
-        logger.error(f"get_answer_detail failed: {e}")
-        return json.dumps({"error": repr(e), "question_id": question_id, "answer_id": answer_id})
+        logger.exception("get_answer_detail failed")
+        return json.dumps(
+            {"error": repr(e), "question_id": question_id, "answer_id": answer_id}
+        )
 
 
 @mcp.tool()
@@ -340,13 +374,14 @@ async def get_article_detail(article_id: str) -> str:
         await state.save_cookies()
         return json.dumps(detail, ensure_ascii=False, indent=2)
     except Exception as e:
-        logger.error(f"get_article_detail failed: {e}")
+        logger.exception("get_article_detail failed")
         return json.dumps({"error": repr(e), "article_id": article_id})
 
 
 # ---------------------------------------------------------------------------
 # P2.2 — Comments
 # ---------------------------------------------------------------------------
+
 
 @mcp.tool()
 async def get_comments(url: str, count: int = 20) -> str:
@@ -357,20 +392,34 @@ async def get_comments(url: str, count: int = 20) -> str:
         count: Max top-level comments to load (default 20)
     """
     try:
+        validate_comment_url(url)
+    except ValueError:
+        return json.dumps(
+            {"error": "Expected an HTTPS Zhihu question, answer or article URL"}
+        )
+
+    try:
         scraper = await state.ensure_browser()
         comments = await scraper.get_comments(url, count=count)
         await state.save_cookies()
-        return json.dumps({
-            "url": url, "count": len(comments), "comments": comments,
-        }, ensure_ascii=False, indent=2)
+        return json.dumps(
+            {
+                "url": url,
+                "count": len(comments),
+                "comments": comments,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
     except Exception as e:
-        logger.error(f"get_comments failed: {e}")
+        logger.exception("get_comments failed")
         return json.dumps({"error": repr(e), "url": url})
 
 
 # ---------------------------------------------------------------------------
 # P2.3 — User profile
 # ---------------------------------------------------------------------------
+
 
 @mcp.tool()
 async def user_profile(token: str) -> str:
@@ -385,7 +434,7 @@ async def user_profile(token: str) -> str:
         await state.save_cookies()
         return json.dumps(profile, ensure_ascii=False, indent=2)
     except Exception as e:
-        logger.error(f"user_profile failed: {e}")
+        logger.exception("user_profile failed")
         return json.dumps({"error": repr(e), "token": token})
 
 
@@ -393,21 +442,20 @@ async def user_profile(token: str) -> str:
 # P2.4 — Auth management
 # ---------------------------------------------------------------------------
 
+
 @mcp.tool()
 async def check_login_status() -> str:
     """Check Zhihu login status in detail.
 
     Returns login state, username if logged in, cookie presence, and expiry info.
     """
-    from zhihu_mcp.cookies import CookieManager
-
-    mgr = CookieManager()
+    mgr = CookieManager(state.config.cookies_path)
     result = mgr.get_status()
     result["logged_in"] = False
 
     try:
         scraper = await state.ensure_browser()
-        if hasattr(scraper, "page") and scraper.page:
+        if isinstance(scraper, ZhihuScraper):
             await scraper.page.goto(
                 "https://www.zhihu.com", wait_until="networkidle", timeout=30000
             )
@@ -430,6 +478,7 @@ async def check_login_status() -> str:
             result["backend"] = "pinchtab"
             result["logged_in"] = mgr.has_auth_cookies()
     except Exception as e:
+        logger.debug("Login check failed", exc_info=True)
         result["login_error"] = str(e)
 
     return json.dumps(result, ensure_ascii=False, indent=2)
@@ -441,32 +490,36 @@ async def delete_cookies() -> str:
 
     After deletion, the next browser operation will start without authentication.
     """
-    from zhihu_mcp.cookies import CookieManager
-
-    mgr = CookieManager()
+    mgr = CookieManager(state.config.cookies_path)
     path = str(mgr.cookies_path)
     existed = mgr.cookies_path.exists()
 
     if existed:
         mgr.cookies_path.unlink()
 
-    return json.dumps({
-        "path": path,
-        "existed": existed,
-        "deleted": existed,
-        "message": "Cookies deleted. Next operation will require re-authentication." if existed
-                   else "No cookie file found.",
-    }, ensure_ascii=False, indent=2)
+    return json.dumps(
+        {
+            "path": path,
+            "existed": existed,
+            "deleted": existed,
+            "message": "Cookies deleted. Next operation will require re-authentication."
+            if existed
+            else "No cookie file found.",
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
 
 
 # ---------------------------------------------------------------------------
 # Resources
 # ---------------------------------------------------------------------------
 
+
 @mcp.resource("zhihu://config")
 async def get_config() -> str:
     """Current configuration."""
-    config_path = _project_dir / "config.json"
+    config_path = config_file()
     if config_path.exists():
         return config_path.read_text(encoding="utf-8")
     return json.dumps({"error": "config.json not found"})
@@ -475,12 +528,13 @@ async def get_config() -> str:
 @mcp.resource("zhihu://cookies")
 async def get_cookie_summary() -> str:
     """Summary of cookie status."""
-    cookie_path = _project_dir / "cookies.json"
+    cookie_path = Path(state.config.cookies_path)
     if not cookie_path.exists():
         return json.dumps({"error": "cookies.json not found"})
 
-    with open(cookie_path) as f:
-        cookies = json.load(f)
+    cookies = json.loads(
+        await asyncio.to_thread(cookie_path.read_text, encoding="utf-8")
+    )
 
     now = time.time()
     summary = []
@@ -500,28 +554,76 @@ async def get_cookie_summary() -> str:
 # Entry point
 # ---------------------------------------------------------------------------
 
-def main():
-    if "--test" in sys.argv:
+
+def parse_args(*, http: bool = False) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Zhihu MCP server")
+    parser.add_argument(
+        "--state-dir", help="Absolute state directory (ZHIHU_MCP_STATE_DIR)"
+    )
+    if http:
+        parser.add_argument(
+            "--host",
+            default=os.getenv("ZHIHU_MCP_HOST", "127.0.0.1"),
+            help="Loopback host (ZHIHU_MCP_HOST)",
+        )
+        parser.add_argument(
+            "--port", type=int, default=os.getenv("ZHIHU_MCP_PORT", "8000")
+        )
+        parser.add_argument(
+            "--interactive-login",
+            action="store_true",
+            help="Allow check_login_status to open a visible sign-in window",
+        )
+    else:
+        parser.add_argument(
+            "--test", action="store_true", help="Run live self-tests against Zhihu"
+        )
+    args = parser.parse_args()
+    if http and (
+        args.host not in ("127.0.0.1", "::1", "localhost")
+        or not 1 <= args.port <= 65535
+    ):
+        parser.error("Use a loopback host and a port between 1 and 65535")
+    if args.state_dir is not None:
+        os.environ["ZHIHU_MCP_STATE_DIR"] = args.state_dir
+    if os.name == "posix":
+        os.umask(0o077)
+    try:
+        state_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    return args
+
+
+async def _stdio() -> None:
+    try:
+        await mcp.run_stdio_async()
+    finally:
+        await state.shutdown()
+
+
+def main() -> None:
+    if parse_args().test:
         logging.basicConfig(level=logging.WARNING)
         asyncio.run(_run_self_tests())
     else:
-        log_path = _project_dir / "mcp_server.log"
+        log_path = state_dir() / "mcp_server.log"
         logging.basicConfig(
             level=logging.INFO,
             format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
             handlers=[logging.FileHandler(log_path)],
         )
-        mcp.run(transport="stdio")
+        asyncio.run(_stdio())
 
 
-async def _run_self_tests():
+async def _run_self_tests() -> None:
     print("=" * 50)
     print("zhihu-mcp Self-Tests")
     print("=" * 50)
 
     passed = failed = 0
 
-    async def run_test(name, coro):
+    async def run_test(name: str, coro: Awaitable[str]) -> dict | None:
         nonlocal passed, failed
         print(f"\n--- {name} ---")
         try:
@@ -532,6 +634,7 @@ async def _run_self_tests():
             print("  PASSED")
             return parsed
         except Exception as e:
+            logger.debug("Live self-test failed", exc_info=True)
             failed += 1
             print(f"  FAILED: {e}")
             return None
@@ -541,13 +644,17 @@ async def _run_self_tests():
     await run_test("cookie_status", cookie_status())
 
     # Search
-    await run_test("search_content(大模型Agent)", search_content("大模型Agent", count=3))
+    await run_test(
+        "search_content(大模型Agent)", search_content("大模型Agent", count=3)
+    )
 
     # Question detail (知乎上的经典问题)
     await run_test("get_question_detail(19550225)", get_question_detail("19550225"))
 
     # Answer detail — 取问题第一个回答做验证
-    q_result = await run_test("get_question_detail(for_answer)", get_question_detail("19550225"))
+    q_result = await run_test(
+        "get_question_detail(for_answer)", get_question_detail("19550225")
+    )
     if q_result and q_result.get("answers"):
         first = q_result["answers"][0]
         aid = first.get("answer_id", "")

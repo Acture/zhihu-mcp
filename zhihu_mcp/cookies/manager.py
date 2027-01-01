@@ -8,7 +8,7 @@ import sqlite3
 import tempfile
 import time
 from pathlib import Path
-from typing import Optional
+from typing import ClassVar
 
 logger = logging.getLogger(__name__)
 
@@ -16,9 +16,9 @@ logger = logging.getLogger(__name__)
 class CookieManager:
     """Manage cookies: load/save JSON, validate auth cookies, check expiry."""
 
-    AUTH_COOKIE_NAMES = {"z_c0", "d_c0", "_xsrf"}
+    AUTH_COOKIE_NAMES: ClassVar[set[str]] = {"z_c0", "d_c0", "_xsrf"}
 
-    def __init__(self, cookies_path: str = "cookies.json"):
+    def __init__(self, cookies_path: str = "cookies.json") -> None:
         self.cookies_path = Path(cookies_path)
 
     def load(self) -> list[dict]:
@@ -50,8 +50,7 @@ class CookieManager:
         now = time.time()
         cookies = self.load()
         return sum(
-            1 for c in cookies
-            if c.get("expires", -1) > 0 and c["expires"] < now
+            1 for c in cookies if c.get("expires", -1) > 0 and c["expires"] < now
         )
 
     def get_status(self) -> dict:
@@ -62,8 +61,7 @@ class CookieManager:
             c["name"] for c in cookies if c.get("name") in self.AUTH_COOKIE_NAMES
         ]
         expired = sum(
-            1 for c in cookies
-            if c.get("expires", -1) > 0 and c["expires"] < now
+            1 for c in cookies if c.get("expires", -1) > 0 and c["expires"] < now
         )
         return {
             "file_exists": self.cookies_path.exists(),
@@ -83,8 +81,8 @@ class ChromeCookieExtractor:
     Uses pycookiecheat (primary) or rookiepy (fallback).
     """
 
-    ZHIHU_DOMAINS = [".zhihu.com", "www.zhihu.com", "zhihu.com"]
-    ZHIHU_URLS = [
+    ZHIHU_DOMAINS: ClassVar[list[str]] = [".zhihu.com", "www.zhihu.com", "zhihu.com"]
+    ZHIHU_URLS: ClassVar[list[str]] = [
         "https://www.zhihu.com",
         "https://zhihu.com",
         "https://zhuanlan.zhihu.com",
@@ -127,9 +125,11 @@ class ChromeCookieExtractor:
         all_cookies = {}
         try:
             for url in ChromeCookieExtractor.ZHIHU_URLS:
-                all_cookies.update(chrome_cookies(url))
+                cookies = chrome_cookies(url)
+                if isinstance(cookies, dict):
+                    all_cookies.update(cookies)
         except Exception as e:
-            logger.warning(f"pycookiecheat failed: {e}")
+            logger.warning(f"pycookiecheat failed: {e}", exc_info=True)
             return []
 
         if not all_cookies:
@@ -150,7 +150,7 @@ class ChromeCookieExtractor:
         try:
             raw = rookiepy.chrome(domains=ChromeCookieExtractor.ZHIHU_DOMAINS)
         except Exception as e:
-            logger.warning(f"rookiepy failed: {e}")
+            logger.warning(f"rookiepy failed: {e}", exc_info=True)
             return []
 
         if not raw:
@@ -158,16 +158,18 @@ class ChromeCookieExtractor:
 
         pw_cookies = []
         for c in raw:
-            pw_cookies.append({
-                "name": c["name"],
-                "value": c["value"],
-                "domain": c["domain"],
-                "path": c.get("path", "/"),
-                "expires": c.get("expires", -1),
-                "httpOnly": c.get("httpOnly", c.get("http_only", False)),
-                "secure": c.get("secure", False),
-                "sameSite": c.get("sameSite", c.get("same_site", "Lax")),
-            })
+            pw_cookies.append(
+                {
+                    "name": c["name"],
+                    "value": c["value"],
+                    "domain": c["domain"],
+                    "path": c.get("path", "/"),
+                    "expires": c.get("expires", -1),
+                    "httpOnly": c.get("httpOnly", c.get("http_only", False)),
+                    "secure": c.get("secure", False),
+                    "sameSite": c.get("sameSite", c.get("same_site", "Lax")),
+                }
+            )
 
         logger.info(f"rookiepy: extracted {len(pw_cookies)} cookies")
         return pw_cookies
@@ -176,16 +178,26 @@ class ChromeCookieExtractor:
     def _enrich_from_chrome_db(simple_cookies: dict) -> list[dict]:
         """Enrich {name: value} cookies with metadata from Chrome's SQLite DB."""
         chrome_db = (
-            Path.home() / "Library" / "Application Support"
-            / "Google" / "Chrome" / "Default" / "Cookies"
+            Path.home()
+            / "Library"
+            / "Application Support"
+            / "Google"
+            / "Chrome"
+            / "Default"
+            / "Cookies"
         )
 
         if not chrome_db.exists():
             return [
                 {
-                    "name": n, "value": v, "domain": ".zhihu.com",
-                    "path": "/", "expires": -1, "httpOnly": False,
-                    "secure": False, "sameSite": "Lax",
+                    "name": n,
+                    "value": v,
+                    "domain": ".zhihu.com",
+                    "path": "/",
+                    "expires": -1,
+                    "httpOnly": False,
+                    "secure": False,
+                    "sameSite": "Lax",
                 }
                 for n, v in simple_cookies.items()
             ]
@@ -212,29 +224,51 @@ class ChromeCookieExtractor:
 
                 if row:
                     host_key, path, expires_utc, is_secure, is_httponly, samesite = row
-                    expires = (expires_utc / 1_000_000) - 11644473600 if expires_utc > 0 else -1
-                    pw_cookies.append({
-                        "name": name, "value": value, "domain": host_key,
-                        "path": path, "expires": expires,
-                        "httpOnly": bool(is_httponly), "secure": bool(is_secure),
-                        "sameSite": samesite_map.get(samesite, "Lax"),
-                    })
+                    expires = (
+                        (expires_utc / 1_000_000) - 11644473600
+                        if expires_utc > 0
+                        else -1
+                    )
+                    pw_cookies.append(
+                        {
+                            "name": name,
+                            "value": value,
+                            "domain": host_key,
+                            "path": path,
+                            "expires": expires,
+                            "httpOnly": bool(is_httponly),
+                            "secure": bool(is_secure),
+                            "sameSite": samesite_map.get(samesite, "Lax"),
+                        }
+                    )
                 else:
-                    pw_cookies.append({
-                        "name": name, "value": value, "domain": ".zhihu.com",
-                        "path": "/", "expires": -1, "httpOnly": False,
-                        "secure": False, "sameSite": "Lax",
-                    })
+                    pw_cookies.append(
+                        {
+                            "name": name,
+                            "value": value,
+                            "domain": ".zhihu.com",
+                            "path": "/",
+                            "expires": -1,
+                            "httpOnly": False,
+                            "secure": False,
+                            "sameSite": "Lax",
+                        }
+                    )
 
             conn.close()
             return pw_cookies
-        except Exception as e:
+        except (sqlite3.Error, OSError, ValueError, TypeError) as e:
             logger.warning(f"Failed to enrich cookies from Chrome DB: {e}")
             return [
                 {
-                    "name": n, "value": v, "domain": ".zhihu.com",
-                    "path": "/", "expires": -1, "httpOnly": False,
-                    "secure": False, "sameSite": "Lax",
+                    "name": n,
+                    "value": v,
+                    "domain": ".zhihu.com",
+                    "path": "/",
+                    "expires": -1,
+                    "httpOnly": False,
+                    "secure": False,
+                    "sameSite": "Lax",
                 }
                 for n, v in simple_cookies.items()
             ]

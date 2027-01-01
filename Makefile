@@ -1,7 +1,7 @@
 .PHONY: install run run-visible test test-unit lint
 
 install:
-	pip install -r requirements.txt
+	python3 -m pip install .
 	playwright install chromium
 
 run:
@@ -17,4 +17,4 @@ test-unit:
 	python3 -m pytest tests/ -v
 
 lint:
-	python3 -m ruff check zhihu_mcp/ mcp_server.py || true
+	python3 -m ruff check zhihu_mcp/ mcp_server.py tests/

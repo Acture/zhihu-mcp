@@ -1,3 +1,3 @@
-from .manager import CookieManager, ChromeCookieExtractor
+from .manager import ChromeCookieExtractor, CookieManager
 
-__all__ = ["CookieManager", "ChromeCookieExtractor"]
+__all__ = ["ChromeCookieExtractor", "CookieManager"]

@@ -10,11 +10,17 @@ so it can be used as a drop-in replacement in mcp_server.py.
 
 import asyncio
 import logging
-from typing import Optional, List, Any
+from typing import Any
 
 import aiohttp
 
-from zhihu_mcp.scraper import ActivityCard, ZhihuScraper
+from zhihu_mcp.scraper import (
+    QUESTION_JS,
+    ActivityCard,
+    ZhihuScraper,
+    resolve_answers,
+    validate_comment_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -99,11 +105,11 @@ class PinchtabScraper:
         pinchtab_url: str,
         profile: str = "zhihu",
         headless: bool = True,
-    ):
+    ) -> None:
         self.pinchtab_url = pinchtab_url.rstrip("/")
         self.profile = profile
         self.headless = headless
-        self.instance_port: Optional[int] = None
+        self.instance_port: int | None = None
         self._time_parser = ZhihuScraper.__new__(ZhihuScraper)
 
     # ------------------------------------------------------------------
@@ -138,15 +144,17 @@ class PinchtabScraper:
                             )
                             return f"http://localhost:{self.instance_port}"
                         if inst.get("status") in ("error", "exited", "stopped"):
-                            logger.warning(f"Flushing stale instance for '{self.profile}'")
+                            logger.warning(
+                                f"Flushing stale instance for '{self.profile}'"
+                            )
                             inst_id = inst.get("id", "")
                             try:
                                 await session.delete(
                                     f"{self.pinchtab_url}/instances/{inst_id}",
                                     timeout=aiohttp.ClientTimeout(total=10),
                                 )
-                            except Exception:
-                                pass
+                            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                                logger.debug("Failed to clear stale instance: %s", exc)
                             await asyncio.sleep(1)
             except asyncio.TimeoutError:
                 logger.warning("Timeout checking Pinchtab instances")
@@ -162,8 +170,13 @@ class PinchtabScraper:
                         if prof.get("name") == self.profile:
                             profile_id = prof["id"]
                             break
-            except Exception:
-                pass
+            except (
+                aiohttp.ClientError,
+                asyncio.TimeoutError,
+                ValueError,
+                KeyError,
+            ) as exc:
+                logger.debug("Failed to list profiles: %s", exc)
 
             # Create profile if it doesn't exist
             if not profile_id:
@@ -176,8 +189,10 @@ class PinchtabScraper:
                     if resp.status in (200, 201):
                         data = await resp.json()
                         profile_id = data.get("id")
-                        logger.info(f"Created Pinchtab profile '{self.profile}' ({profile_id})")
-                except Exception as e:
+                        logger.info(
+                            f"Created Pinchtab profile '{self.profile}' ({profile_id})"
+                        )
+                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
                     raise RuntimeError(f"Failed to create Pinchtab profile: {e}")
 
             if not profile_id:
@@ -227,7 +242,7 @@ class PinchtabScraper:
         url: str,
         js_expression: str,
         wait_seconds: float = 5,
-        pre_scripts: Optional[List[str]] = None,
+        pre_scripts: list[str] | None = None,
     ) -> Any:
         """Navigate to URL, optionally run pre-scripts, then evaluate JS and return result.
 
@@ -285,7 +300,11 @@ class PinchtabScraper:
                                 timeout=aiohttp.ClientTimeout(total=10),
                             )
                             await asyncio.sleep(1)
-                        except Exception as e:
+                        except (
+                            aiohttp.ClientError,
+                            asyncio.TimeoutError,
+                            ValueError,
+                        ) as e:
                             logger.debug(f"Pre-script failed (non-fatal): {e}")
 
                 # Run main extraction
@@ -311,7 +330,7 @@ class PinchtabScraper:
                             json={"action": "close", "tabId": tab_id},
                             timeout=aiohttp.ClientTimeout(total=5),
                         )
-                    except Exception as e:
+                    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
                         logger.warning(f"Failed to close tab: {e}")
 
     # ------------------------------------------------------------------
@@ -320,7 +339,7 @@ class PinchtabScraper:
 
     async def fetch_activities(
         self, token: str, scroll_count: int = 1
-    ) -> List[ActivityCard]:
+    ) -> list[ActivityCard]:
         """Fetch activities via Pinchtab HTTP API."""
         url = self.BASE_URL.format(token=token)
         logger.info(f"Pinchtab fetching: {url}")
@@ -333,15 +352,17 @@ class PinchtabScraper:
         cards = []
         for data in activities_data:
             try:
-                cards.append(ActivityCard(
-                    title=data.get("title", ""),
-                    link=data.get("link", ""),
-                    summary=data.get("summary", ""),
-                    time=self._time_parser._parse_time(data.get("time", "")),
-                    author=token,
-                    raw_time=data.get("time", ""),
-                ))
-            except Exception as e:
+                cards.append(
+                    ActivityCard(
+                        title=data.get("title", ""),
+                        link=data.get("link", ""),
+                        summary=data.get("summary", ""),
+                        time=self._time_parser._parse_time(data.get("time", "")),
+                        author=token,
+                        raw_time=data.get("time", ""),
+                    )
+                )
+            except (ValueError, TypeError, OverflowError, AttributeError) as e:
                 logger.debug(f"Failed to create ActivityCard: {e}")
 
         logger.info(f"Pinchtab found {len(cards)} cards for {token}")
@@ -352,16 +373,24 @@ class PinchtabScraper:
     # ------------------------------------------------------------------
 
     async def search(
-        self, keyword: str, sort: str = "relevance", content_type: str = "all", count: int = 10
-    ) -> List[dict]:
+        self,
+        keyword: str,
+        sort: str = "relevance",
+        content_type: str = "all",
+        count: int = 10,
+    ) -> list[dict]:
         """Search Zhihu content by keyword via Pinchtab."""
-        sort_map = {"relevance": "default", "newest": "created_time", "most_upvoted": "upvoted_count"}
+        sort_map = {
+            "relevance": "default",
+            "newest": "created_time",
+            "most_upvoted": "upvoted_count",
+        }
         sort_param = sort_map.get(sort, "default")
         url = f"https://www.zhihu.com/search?type=content&q={keyword}&sort={sort_param}"
 
         js = """
         (() => {
-            const maxCount = %d;
+            const maxCount = MAX_COUNT;
             const results = [];
             const items = document.querySelectorAll('.List-item, .SearchResult-Card, .ContentItem');
 
@@ -402,7 +431,7 @@ class PinchtabScraper:
             });
             return results;
         })()
-        """ % count
+        """.replace("MAX_COUNT", str(int(count)))
 
         result = await self._navigate_and_evaluate(url, js)
         return result if isinstance(result, list) else []
@@ -415,60 +444,11 @@ class PinchtabScraper:
         """Get question detail via Pinchtab."""
         url = f"https://www.zhihu.com/question/{question_id}"
 
-        js = """
-        (() => {
-            const result = {};
-
-            const titleEl = document.querySelector('.QuestionHeader-title, h1[class*="QuestionHeader"]');
-            if (titleEl) result.title = titleEl.textContent.trim();
-
-            const descEl = document.querySelector('.QuestionRichText, .QuestionHeader-detail .RichText');
-            if (descEl) result.description = descEl.textContent.trim();
-
-            const metaEls = document.querySelectorAll('.NumberBoard-itemValue');
-            if (metaEls.length >= 1) result.followers = metaEls[0]?.textContent?.trim();
-            if (metaEls.length >= 2) result.views = metaEls[1]?.textContent?.trim();
-
-            const ansCountEl = document.querySelector('.List-headerText span, h4.List-headerText');
-            if (ansCountEl) {
-                const m = ansCountEl.textContent.match(/(\\d+)/);
-                if (m) result.answer_count = parseInt(m[1]);
-            }
-
-            const topicEls = document.querySelectorAll('.TopicLink .Popover div, .Tag-content');
-            result.topics = Array.from(topicEls).map(el => el.textContent.trim()).filter(t => t);
-
-            const answers = [];
-            const ansItems = document.querySelectorAll('.AnswerItem, .List-item');
-            ansItems.forEach((item, i) => {
-                if (i >= 5) return;
-                const ans = {};
-                const authorEl = item.querySelector('.AuthorInfo-name a, .UserLink-link');
-                if (authorEl) ans.author = authorEl.textContent.trim();
-                const contentEl = item.querySelector('.RichContent-inner .RichText');
-                if (contentEl) ans.excerpt = contentEl.textContent.trim().substring(0, 200);
-                const voteEl = item.querySelector('button[aria-label*="赞同"]');
-                if (voteEl) {
-                    const m = voteEl.textContent.match(/(\\d+)/);
-                    if (m) ans.upvotes = parseInt(m[1]);
-                }
-                const linkEl = item.querySelector('a[href*="/answer/"]');
-                if (linkEl) {
-                    const m2 = linkEl.href.match(/\\/answer\\/(\\d+)/);
-                    if (m2) ans.answer_id = m2[1];
-                }
-                if (ans.author || ans.excerpt) answers.push(ans);
-            });
-            result.answers = answers;
-            result.question_id = window.location.pathname.match(/\\/question\\/(\\d+)/)?.[1] || '';
-            result.url = window.location.href;
-
-            return result;
-        })()
-        """
-
-        result = await self._navigate_and_evaluate(url, js)
-        return result if isinstance(result, dict) else {}
+        result = await self._navigate_and_evaluate(url, f"({QUESTION_JS})(true)")
+        if not isinstance(result, dict):
+            return {}
+        resolve_answers(result, question_id, include_url=False)
+        return result
 
     # ------------------------------------------------------------------
     # Answer detail
@@ -580,8 +560,9 @@ class PinchtabScraper:
     # Comments
     # ------------------------------------------------------------------
 
-    async def get_comments(self, url: str, count: int = 20) -> List[dict]:
+    async def get_comments(self, url: str, count: int = 20) -> list[dict]:
         """Get comments for a content page via Pinchtab."""
+        validate_comment_url(url)
         # Click comment button to open comment section
         click_comment_js = """
         (() => {
@@ -593,7 +574,7 @@ class PinchtabScraper:
 
         js = """
         (() => {
-            const maxCount = %d;
+            const maxCount = MAX_COUNT;
             const results = [];
             const items = document.querySelectorAll('.CommentItem, [class*="CommentItemV2"]');
 
@@ -631,7 +612,7 @@ class PinchtabScraper:
             });
             return results;
         })()
-        """ % count
+        """.replace("MAX_COUNT", str(int(count)))
 
         result = await self._navigate_and_evaluate(
             url, js, wait_seconds=5, pre_scripts=[click_comment_js]

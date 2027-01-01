@@ -1,29 +1,107 @@
 """Zhihu scraper — DOM extraction for activities, search, detail, comments, profiles."""
 
 import asyncio
+import json
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Optional, List
+from importlib.resources import files
+from urllib.parse import urlsplit
 
-from playwright.async_api import Page, TimeoutError as PlaywrightTimeout
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import Page
+from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 logger = logging.getLogger(__name__)
 
+QUESTION_JS = files("zhihu_mcp").joinpath("question.js").read_text(encoding="utf-8")
+_ANSWER_LINK = re.compile(
+    r"(?:(?:https?:)?//(?:www\.)?zhihu\.com/|/?)question/([1-9][0-9]*)/answer/([1-9][0-9]*)/?(?:[?#].*)?"
+)
+
+
+def validate_comment_url(url: str) -> None:
+    """Accept only HTTPS Zhihu content permalinks, before any browser navigation."""
+    # urlsplit normalizes some control characters, and browsers treat '\' as '/'.
+    if re.search(r"[\s\x00-\x1f\x7f\\]|%(?![0-9a-fA-F]{2})", url):
+        raise ValueError("Malformed content URL")
+    parts = urlsplit(url)
+    host = parts.hostname
+    if parts.scheme != "https" or parts.netloc.lower() not in (host, f"{host}:443"):
+        raise ValueError("Expected an HTTPS content URL without credentials")
+    if host in ("www.zhihu.com", "zhihu.com"):
+        if re.fullmatch(r"/question/[1-9][0-9]*(?:/answer/[1-9][0-9]*)?/?", parts.path):
+            return
+    elif host == "zhuanlan.zhihu.com" and re.fullmatch(r"/p/[1-9][0-9]*/?", parts.path):
+        return
+    raise ValueError("Expected a Zhihu question, answer or article URL")
+
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """JSON normally keeps the last duplicate key, hiding conflicting IDs."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate metadata field")
+    return fields
+
+
+def _answer_id(question_id: str, zop: str | None, links: list[str]) -> str | None:
+    """Require agreement among the container's own answer identifiers."""
+    ids: set[str] = set()
+    if zop:
+        try:
+            data = json.loads(zop, parse_int=str, object_pairs_hook=_unique_fields)
+        except (json.JSONDecodeError, RecursionError):
+            data = None
+        except ValueError:
+            return None
+        if isinstance(data, dict):
+            if data.get("type", "answer") != "answer":
+                return None
+            if data.get("questionId", question_id) != question_id:
+                return None
+            item_id = data.get("itemId")
+            if isinstance(item_id, str) and re.fullmatch(r"[1-9][0-9]*", item_id):
+                ids.add(item_id)
+    for link in links:
+        match = _ANSWER_LINK.fullmatch(link.strip())
+        if match:
+            if match[1] != question_id:
+                return None
+            ids.add(match[2])
+    return ids.pop() if len(ids) == 1 else None
+
+
+def resolve_answers(detail: dict, question_id: str, *, include_url: bool) -> None:
+    """Remove internal DOM evidence even if navigation landed on another page."""
+    for answer in detail.get("answers", []):
+        zop = answer.pop("zop", None)
+        links = answer.pop("permalinks", [])
+        if detail.get("question_id") != question_id or not question_id:
+            continue
+        answer_id = _answer_id(question_id, zop, links)
+        if answer_id:
+            answer["answer_id"] = answer_id
+            if include_url:
+                answer["url"] = (
+                    f"https://www.zhihu.com/question/{question_id}/answer/{answer_id}"
+                )
+
+
 # Regex to strip HTML tags from text (img → [图片], other tags removed)
-_IMG_TAG_RE = re.compile(r'<img\b[^>]*/?\s*>', re.IGNORECASE)
-_HTML_TAG_RE = re.compile(r'<[^>]+>')
+_IMG_TAG_RE = re.compile(r"<img\b[^>]*/?\s*>", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
 def _clean_html(text: str) -> str:
     """Strip HTML tags from text, replacing img tags with [图片]."""
     if not text:
         return text
-    text = _IMG_TAG_RE.sub('[图片]', text)
-    text = _HTML_TAG_RE.sub('', text)
+    text = _IMG_TAG_RE.sub("[图片]", text)
+    text = _HTML_TAG_RE.sub("", text)
     # Collapse multiple [图片] markers
-    text = re.sub(r'(\[图片\]\s*)+', '[图片] ', text)
+    text = re.sub(r"(\[图片\]\s*)+", "[图片] ", text)
     return text.strip()
 
 
@@ -48,7 +126,7 @@ class ZhihuScraper:
 
     BASE_URL = "https://www.zhihu.com/people/{token}/activities"
 
-    def __init__(self, page: Page):
+    def __init__(self, page: Page) -> None:
         self.page = page
 
     async def fetch_activities(
@@ -65,7 +143,9 @@ class ZhihuScraper:
             except PlaywrightTimeout:
                 logger.warning(f"Timeout loading {url}, retrying...")
                 try:
-                    await self.page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                    await self.page.goto(
+                        url, wait_until="domcontentloaded", timeout=30000
+                    )
                 except PlaywrightTimeout:
                     if attempt < max_retries - 1:
                         await asyncio.sleep(3)
@@ -171,26 +251,28 @@ class ZhihuScraper:
         cards = []
         for data in activities_data:
             try:
-                cards.append(ActivityCard(
-                    title=data.get("title", ""),
-                    link=data.get("link", ""),
-                    summary=data.get("summary", ""),
-                    time=self._parse_time(data.get("time", "")),
-                    author=author_token,
-                    raw_time=data.get("time", ""),
-                ))
-            except Exception as e:
+                cards.append(
+                    ActivityCard(
+                        title=data.get("title", ""),
+                        link=data.get("link", ""),
+                        summary=data.get("summary", ""),
+                        time=self._parse_time(data.get("time", "")),
+                        author=author_token,
+                        raw_time=data.get("time", ""),
+                    )
+                )
+            except (ValueError, TypeError, OverflowError, AttributeError) as e:
                 logger.debug(f"Failed to create ActivityCard: {e}")
 
         return cards
 
     def _parse_time(self, time_str: str) -> datetime:
         """Parse Chinese time strings to datetime."""
+        now = datetime.now().astimezone().replace(tzinfo=None)
         if not time_str:
-            return datetime.now()
+            return now
 
         time_str = time_str.strip()
-        now = datetime.now()
 
         if "分钟前" in time_str:
             m = re.search(r"(\d+)", time_str)
@@ -214,13 +296,15 @@ class ZhihuScraper:
             return yesterday
         elif re.match(r"\d{4}-\d{2}-\d{2}", time_str):
             try:
-                return datetime.strptime(time_str[:10], "%Y-%m-%d")
+                return datetime.fromisoformat(time_str[:10])
             except ValueError:
                 pass
         elif re.match(r"\d{1,2}-\d{1,2}", time_str):
             try:
                 month, day = map(int, time_str.split("-"))
-                return datetime(now.year, month, day)
+                return now.replace(
+                    month=month, day=day, hour=0, minute=0, second=0, microsecond=0
+                )
             except ValueError:
                 pass
 
@@ -231,8 +315,12 @@ class ZhihuScraper:
     # ------------------------------------------------------------------
 
     async def search(
-        self, keyword: str, sort: str = "relevance", content_type: str = "all", count: int = 10
-    ) -> List[dict]:
+        self,
+        keyword: str,
+        sort: str = "relevance",
+        content_type: str = "all",
+        count: int = 10,
+    ) -> list[dict]:
         """Search Zhihu content by keyword via internal API.
 
         Args:
@@ -242,12 +330,22 @@ class ZhihuScraper:
             count: Max results to return
         """
         # Use Zhihu's internal search API (more reliable than DOM scraping)
-        sort_map = {"relevance": "default", "newest": "created_time", "most_upvoted": "upvoted_count"}
-        type_map = {"all": "general", "question": "general", "article": "general", "answer": "general"}
+        sort_map = {
+            "relevance": "default",
+            "newest": "created_time",
+            "most_upvoted": "upvoted_count",
+        }
+        type_map = {
+            "all": "general",
+            "question": "general",
+            "article": "general",
+            "answer": "general",
+        }
         sort_param = sort_map.get(sort, "default")
         search_type = type_map.get(content_type, "general")
 
-        raw = await self.page.evaluate("""async (params) => {
+        raw = await self.page.evaluate(
+            """async (params) => {
             try {
                 const url = `https://www.zhihu.com/api/v4/search_v3?t=${params.type}&q=${encodeURIComponent(params.keyword)}&correction=1&offset=0&limit=${params.limit}&lc_idx=0&show_all_topics=0&sort=${params.sort}`;
                 const resp = await fetch(url, {
@@ -259,7 +357,14 @@ class ZhihuScraper:
             } catch(e) {
                 return {error: e.message};
             }
-        }""", {"keyword": keyword, "type": search_type, "limit": min(count + 5, 20), "sort": sort_param})
+        }""",
+            {
+                "keyword": keyword,
+                "type": search_type,
+                "limit": min(count + 5, 20),
+                "sort": sort_param,
+            },
+        )
 
         if isinstance(raw, dict) and "error" in raw:
             logger.warning(f"Search API error: {raw['error']}")
@@ -326,79 +431,10 @@ class ZhihuScraper:
         url = f"https://www.zhihu.com/question/{question_id}"
         await self._navigate(url)
 
-        detail = await self.page.evaluate("""
-            () => {
-                // Helper: strip img tags → [图片], then get text
-                function cleanText(el) {
-                    const clone = el.cloneNode(true);
-                    clone.querySelectorAll('img').forEach(img => {
-                        img.replaceWith('[图片]');
-                    });
-                    return clone.textContent.trim();
-                }
-                function parseNum(s) {
-                    if (!s) return 0;
-                    return parseInt(s.replace(/,/g, '')) || 0;
-                }
-
-                const result = {};
-                const titleEl = document.querySelector('.QuestionHeader-title, h1[class*="QuestionHeader"]');
-                if (titleEl) result.title = titleEl.textContent.trim();
-
-                const descEl = document.querySelector('.QuestionRichText, .QuestionHeader-detail .RichText');
-                if (descEl) result.description = cleanText(descEl);
-
-                const metaEls = document.querySelectorAll('.NumberBoard-itemValue');
-                if (metaEls.length >= 1) result.followers = parseNum(metaEls[0]?.textContent);
-                if (metaEls.length >= 2) result.views = parseNum(metaEls[1]?.textContent);
-
-                const ansCountEl = document.querySelector('.List-headerText span, h4.List-headerText');
-                if (ansCountEl) {
-                    const m = ansCountEl.textContent.match(/([\\d,]+)/);
-                    if (m) result.answer_count = parseInt(m[1].replace(/,/g, ''));
-                }
-
-                const topicEls = document.querySelectorAll('.TopicLink .Popover div, .Tag-content');
-                result.topics = Array.from(topicEls).map(el => el.textContent.trim()).filter(t => t);
-
-                const qid = window.location.pathname.match(/\\/question\\/(\\d+)/)?.[1] || '';
-                const answers = [];
-                const ansItems = document.querySelectorAll('.AnswerItem');
-                ansItems.forEach((item, i) => {
-                    if (i >= 10) return;
-                    const ans = {};
-                    const authorLinks = item.querySelectorAll('.AuthorInfo-content .UserLink-link');
-                    for (const a of authorLinks) {
-                        const t = a.textContent.trim();
-                        if (t) { ans.author = t; break; }
-                    }
-                    const contentEl = item.querySelector('.RichContent-inner .RichText');
-                    if (contentEl) ans.excerpt = cleanText(contentEl).substring(0, 200);
-                    const voteEl = item.querySelector('button[aria-label*="赞同"]');
-                    if (voteEl) {
-                        const aria = voteEl.getAttribute('aria-label') || '';
-                        const m = aria.match(/(\\d+)/);
-                        if (m) ans.upvotes = parseInt(m[1]);
-                    }
-                    const linkEl = item.querySelector('a[href*="/answer/"]');
-                    if (linkEl) {
-                        const m2 = linkEl.href.match(/answer\\/(\\d+)/);
-                        if (m2) {
-                            ans.answer_id = m2[1];
-                            ans.url = 'https://www.zhihu.com/question/' + qid + '/answer/' + m2[1];
-                        }
-                    }
-                    if (ans.author || ans.excerpt) answers.push(ans);
-                });
-                result.answers = answers;
-                result.question_id = qid;
-                result.url = window.location.href;
-
-                return result;
-            }
-        """)
+        detail = await self.page.evaluate(QUESTION_JS, False)
         # Post-process: strip HTML from text fields
         if detail:
+            resolve_answers(detail, question_id, include_url=True)
             if detail.get("description"):
                 detail["description"] = _clean_html(detail["description"])
             for ans in detail.get("answers", []):
@@ -425,8 +461,8 @@ class ZhihuScraper:
                 })()
             """)
             await asyncio.sleep(1)
-        except Exception:
-            pass
+        except PlaywrightError as exc:
+            logger.debug("Optional page interaction failed: %s", exc)
 
         result = await self.page.evaluate("""
             () => {
@@ -538,15 +574,16 @@ class ZhihuScraper:
     # Comments
     # ------------------------------------------------------------------
 
-    async def get_comments(self, url: str, count: int = 20) -> List[dict]:
+    async def get_comments(self, url: str, count: int = 20) -> list[dict]:
         """Get comments for a content page.
 
         Args:
             url: Full URL to the content page
             count: Max top-level comments to load
         """
+        validate_comment_url(url)
         current = self.page.url
-        if not current or current.split('?')[0] != url.split('?')[0]:
+        if not current or current.split("?")[0] != url.split("?")[0]:
             await self._navigate(url)
 
         # Open comment section via JS — click the answer's comment button, not the question's
@@ -564,16 +601,19 @@ class ZhihuScraper:
                 })()
             """)
             await asyncio.sleep(2)
-        except Exception:
-            pass
+        except PlaywrightError as exc:
+            logger.debug("Optional page interaction failed: %s", exc)
 
         try:
-            await self.page.wait_for_selector('.CommentContent, .CommentItem', timeout=5000)
+            await self.page.wait_for_selector(
+                ".CommentContent, .CommentItem", timeout=5000
+            )
         except PlaywrightTimeout:
             pass
         await asyncio.sleep(1)
 
-        return await self.page.evaluate("""
+        return await self.page.evaluate(
+            """
             (maxCount) => {
                 const results = [];
                 // .CommentContent holds the comment text; author is in a sibling element
@@ -600,7 +640,9 @@ class ZhihuScraper:
                 });
                 return results;
             }
-        """, count)
+        """,
+            count,
+        )
 
     # ------------------------------------------------------------------
     # User profile
@@ -666,7 +708,9 @@ class ZhihuScraper:
                 await self.page.goto(url, wait_until="networkidle", timeout=30000)
             except PlaywrightTimeout:
                 try:
-                    await self.page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                    await self.page.goto(
+                        url, wait_until="domcontentloaded", timeout=30000
+                    )
                 except PlaywrightTimeout:
                     if attempt < 2:
                         await asyncio.sleep(3)
@@ -675,10 +719,7 @@ class ZhihuScraper:
 
             title = await self.page.title()
             if "unhuman" in self.page.url or "安全验证" in title:
-                if attempt < 2:
-                    await asyncio.sleep(5 + attempt * 5)
-                    continue
-                break
+                raise RuntimeError("Manual verification required in the browser")
             return
 
         await asyncio.sleep(2)

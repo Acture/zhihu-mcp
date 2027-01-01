@@ -2,10 +2,10 @@
 
 import sqlite3
 import threading
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
 
 
 @dataclass
@@ -25,7 +25,7 @@ class StoredActivity:
 class Database:
     """SQLite database for storing Zhihu activities."""
 
-    def __init__(self, db_path: str = "zhihu_activities.db"):
+    def __init__(self, db_path: str = "zhihu_activities.db") -> None:
         self.db_path = db_path
         self._local = threading.local()
         self._init_db()
@@ -37,7 +37,7 @@ class Database:
         return self._local.conn
 
     @contextmanager
-    def _transaction(self):
+    def _transaction(self) -> Generator[sqlite3.Connection, None, None]:
         conn = self._get_connection()
         try:
             yield conn
@@ -63,9 +63,7 @@ class Database:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_unique_id ON activities(unique_id)"
             )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_author ON activities(author)"
-            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_author ON activities(author)")
 
     def is_seen(self, unique_id: str) -> bool:
         conn = self._get_connection()
@@ -96,7 +94,7 @@ class Database:
             return False
 
     def get_recent_activities(
-        self, author: Optional[str] = None, limit: int = 50
+        self, author: str | None = None, limit: int = 50
     ) -> list[StoredActivity]:
         conn = self._get_connection()
         if author:
@@ -125,7 +123,7 @@ class Database:
             self._local.conn.close()
 
     @staticmethod
-    def _row_to_activity(row) -> StoredActivity:
+    def _row_to_activity(row: sqlite3.Row) -> StoredActivity:
         return StoredActivity(
             id=row["id"],
             unique_id=row["unique_id"],
@@ -133,6 +131,8 @@ class Database:
             link=row["link"],
             summary=row["summary"],
             author=row["author"],
-            time=datetime.fromisoformat(row["time"]) if row["time"] else datetime.now(),
+            time=datetime.fromisoformat(row["time"])
+            if row["time"]
+            else datetime.now().astimezone().replace(tzinfo=None),
             created_at=datetime.fromisoformat(row["created_at"]),
         )

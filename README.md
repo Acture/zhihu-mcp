@@ -73,176 +73,63 @@ MCP for 知乎/zhihu.com。
 - 控制调用频率，避免短时间内大量请求
 - 本项目基于学习目的，禁止用于违法行为
 
-## 1. 快速开始
+## 1. 快速开始 / Quick start
 
-### 1.1. 安装
+需要 Python 3.10+。在本项目根目录安装，或把 `.` 替换为已构建的 wheel 文件。安装后可在任意目录运行。
+Use Python 3.10+ and run the following from the project root, or replace `.` with a wheel path. The installed commands work outside the checkout.
 
-需要 **Python 3.10+**（`mcp` 包要求）。
-
-```bash
-# 克隆项目
-git clone https://github.com/ay/zhihu-mcp.git
-cd zhihu-mcp
-
-# 创建虚拟环境并安装依赖
-python3 -m venv venv
-source venv/bin/activate   # Windows: venv\Scripts\activate
-pip install -r requirements.txt
-
-# 安装 Playwright 浏览器
+```sh
+uv tool install --python 3.12 --with-executables-from playwright .
 playwright install chromium
 ```
 
-### 1.2. 配置 Cookie
+如已备好匹配的浏览器，可直接执行 `uv tool install --python 3.12 .`，无需额外安装 Playwright 命令。
+With a matching browser already installed, use `uv tool install --python 3.12 .` to expose just the two server commands.
 
-知乎需要登录才能正常使用。将浏览器中的知乎 Cookie 导出为 `cookies.json`（Playwright 格式），放在项目根目录。
+第二步仅在需要抓取且缺少匹配版本的完整 Chromium 时执行。已有浏览器缓存可通过 `PLAYWRIGHT_BROWSERS_PATH` 指定，安装与运行时须保持一致。
+Only install Chromium if the matching full browser is missing and you need browser tools. Keep `PLAYWRIGHT_BROWSERS_PATH` the same for installation and use. Importing the package, starting the server and listing tools do not open a browser or sign in.
 
-**获取方式：**
+Playwright 的持久化和备用浏览器均启用 Chromium 沙箱并校验证书。
+Both persistent and fallback Playwright launches require Chromium sandbox support and verify HTTPS certificates.
 
-1. 使用浏览器扩展（如 EditThisCookie、Cookie-Editor）导出
-2. 从其他知乎项目（如 zhihu_monitor）复制
-3. 确保包含 `z_c0`（认证 token）和 `d_c0`（设备 token）
+### 本地状态 / Local state
 
-### 1.3. 启动 MCP 服务
+- 两个命令均支持 `--state-dir`，优先于 `ZHIHU_MCP_STATE_DIR`。指定可写的绝对目录。默认使用系统用户状态目录。
+  Both commands accept an absolute writable `--state-dir`, overriding `ZHIHU_MCP_STATE_DIR`. Defaults are `~/Library/Application Support/zhihu-mcp` on macOS, `%LOCALAPPDATA%\zhihu-mcp` on Windows and `$XDG_STATE_HOME/zhihu-mcp` (normally `~/.local/state/zhihu-mcp`) on Linux.
+- 状态包括 `config.json`、Playwright 格式的 `cookies.json`、`zhihu-profile/`、`zhihu_activities.db` 和 stdio 日志 `mcp_server.log`。迁移时先停旧服务并备份，再指定原状态目录。不要让两个进程同时使用同一浏览器配置目录。
+  Stop the previous server and back up these files before reusing its state directory. Never share an active profile between processes. Keep state private and separate from the installation.
+- `ZHIHU_MCP_CONFIG` 可指定其他 JSON 配置文件。相对配置路径、`cookies_path` 和 `browser.user_data_dir` 均相对状态目录，绝对路径原样使用。默认无头，`HEADLESS=true|false` 优先于 `browser.headless`。
+  Set `ZHIHU_MCP_CONFIG` to use another JSON file. Relative config, cookie and browser profile paths resolve under the state directory. Absolute paths are preserved. Set `HEADLESS=false` for a visible browser. The environment overrides `browser.headless`.
 
-```bash
-# 默认：无头模式
-python3 mcp_server.py
+## 2. MCP 客户端接入 / Client setup
 
-# 如果需要看到浏览器界面（调试用）
-HEADLESS=false python3 mcp_server.py
+**stdio** — 将客户端命令设为 `zhihu-mcp`。如客户端找不到命令，可使用安装后可执行文件的绝对路径。
+Set the client command to `zhihu-mcp` or its installed absolute path. The optional `--test` runs **live** requests. For an offline smoke test, initialize and list tools only.
+
+**Streamable HTTP** — 单独运行服务，再将客户端指向 `http://127.0.0.1:8000/mcp`。以下示例使用默认值。
+Run the server separately and connect the client to that URL. The example shows the defaults.
+
+```sh
+zhihu-mcp-serve --host 127.0.0.1 --port 8000
 ```
 
-### 1.4. 验证
-
-```bash
-# 运行内置自测
-python3 mcp_server.py --test
-```
-
-## 2. MCP 客户端接入
-
-本服务使用 **stdio** 传输协议（标准输入/输出），兼容所有支持 stdio MCP 的客户端。
-
-<details>
-<summary><b>Claude Code CLI</b></summary>
-
-```bash
-claude mcp add zhihu-mcp -- /path/to/zhihu-mcp/venv/bin/python3 /path/to/zhihu-mcp/mcp_server.py
-```
-
-</details>
-
-<details>
-<summary><b>Claude Desktop</b></summary>
-
-编辑 `~/Library/Application Support/Claude/claude_desktop_config.json`：
-
-```json
-{
-  "mcpServers": {
-    "zhihu-mcp": {
-      "command": "/path/to/zhihu-mcp/venv/bin/python3",
-      "args": ["/path/to/zhihu-mcp/mcp_server.py"],
-      "env": {
-        "HEADLESS": "true"
-      }
-    }
-  }
-}
-```
-
-</details>
-
-<details>
-<summary><b>Cursor</b></summary>
-
-在项目根目录创建 `.cursor/mcp.json`：
-
-```json
-{
-  "mcpServers": {
-    "zhihu-mcp": {
-      "command": "/path/to/zhihu-mcp/venv/bin/python3",
-      "args": ["/path/to/zhihu-mcp/mcp_server.py"],
-      "env": {
-        "HEADLESS": "true"
-      }
-    }
-  }
-}
-```
-
-</details>
-
-<details>
-<summary><b>VSCode</b></summary>
-
-在项目根目录创建 `.vscode/mcp.json`：
-
-```json
-{
-  "servers": {
-    "zhihu-mcp": {
-      "command": "/path/to/zhihu-mcp/venv/bin/python3",
-      "args": ["/path/to/zhihu-mcp/mcp_server.py"],
-      "env": {
-        "HEADLESS": "true"
-      }
-    }
-  }
-}
-```
-
-</details>
-
-<details>
-<summary><b>OpenClaw（通过 MCPorter）</b></summary>
-
-```bash
-# 安装 MCPorter（如未安装）
-npm i -g mcporter
-
-# 添加 zhihu-mcp 到 MCPorter 配置
-npx mcporter config add zhihu-mcp /path/to/zhihu-mcp/venv/bin/python3 /path/to/zhihu-mcp/mcp_server.py
-
-# 验证
-npx mcporter list zhihu-mcp
-```
-
-或直接编辑 MCPorter 配置文件（通常在 `~/.config/mcporter/config.json` 或 OpenClaw 项目的 `config/mcporter.json`）：
-
-```json
-{
-  "mcpServers": {
-    "zhihu-mcp": {
-      "command": "/path/to/zhihu-mcp/venv/bin/python3",
-      "args": ["/path/to/zhihu-mcp/mcp_server.py"],
-      "env": {
-        "HEADLESS": "true",
-        "TMPDIR": "/tmp"
-      }
-    }
-  }
-}
-```
-
-</details>
-
-<details>
-<summary><b>其他 MCP 客户端</b></summary>
-
-任何支持 stdio MCP 协议的客户端都可以接入。核心配置：
-
-- **command**: `python3`（或 venv 中的 python 路径）
-- **args**: `["/path/to/zhihu-mcp/mcp_server.py"]`
-- **transport**: `stdio`
-
-</details>
+- 仅允许回环地址 `127.0.0.1`、`::1`、`localhost`。命令行参数优先于 `ZHIHU_MCP_HOST` 和 `ZHIHU_MCP_PORT`。此端点没有用户认证，请勿对外转发。
+  Only loopback hosts are accepted. CLI options override the host and port environment variables. Do not expose this unauthenticated endpoint to other users.
+- HTTP 端点使用无状态 JSON 响应，不分配 MCP 会话 ID。所有客户端共享该进程的浏览器和登录状态，工具调用串行执行。
+  Streamable HTTP uses stateless JSON responses without a session ID or a persistent event stream. Clients share the server's browser and sign-in state. Tool calls run one at a time.
+- 若希望登录失效时由 `check_login_status` 临时打开窗口，启动 HTTP 命令时加 `--interactive-login`。手动登录或验证后再次调用该工具即可恢复无头。
+  Add `--interactive-login` to opt into a visible window when an HTTP login check needs user action. Complete verification manually and check again to resume headless operation.
 
 ## 3. 可用 MCP 工具
 
-连接成功后，可使用以下 12 个 MCP 工具：
+stdio 提供下列全部 12 个工具及 `zhihu://config`、`zhihu://cookies` 两个资源。HTTP 只提供内容搜索与浏览的 5 个工具、`user_profile` 和 `check_login_status`。
+Stdio exposes all 12 tools and both resources. HTTP exposes the five content tools below plus `user_profile` and `check_login_status`.
+
+`get_question_detail` 仅在回答自身元数据可确认时提供字符串 `answer_id`。若证据缺失或冲突，省略该字段和相应链接。
+Answer IDs are decimal strings. Missing or conflicting metadata leaves the ID and permalink absent.
+
+评论仅接受知乎问题、回答和专栏文章的完整 HTTPS 链接，可带查询参数和片段。
+Use HTTPS URLs on www.zhihu.com or zhihu.com for questions and answers, and zhuanlan.zhihu.com/p/ for articles. Only the default HTTPS port is accepted.
 
 ### 内容搜索与浏览
 
@@ -316,7 +203,7 @@ npx mcporter list zhihu-mcp
 ```
 
 **工作原理：**
-1. AI Agent 通过 MCP stdio 协议调用工具
+1. AI Agent 通过 MCP stdio 或 Streamable HTTP 协议调用工具
 2. `mcp_server.py` 接收请求，驱动 Playwright 无头浏览器
 3. 浏览器注入 stealth 反检测脚本，访问知乎页面
 4. 搜索功能使用知乎内部 API（`/api/v4/search_v3`），更稳定
@@ -329,6 +216,8 @@ npx mcporter list zhihu-mcp
 zhihu-mcp/
 ├── mcp_server.py            # MCP 服务器入口（12 个工具定义）
 ├── zhihu_mcp/               # 核心包
+│   ├── http_server.py       # Streamable HTTP 入口
+│   ├── question.js          # 问题页 DOM 提取
 │   ├── scraper.py           # 知乎页面抓取（DOM 提取 + 内部 API）
 │   ├── config.py            # 配置管理
 │   ├── storage.py           # SQLite 数据层
@@ -373,10 +262,12 @@ zhihu-mcp 是 zhihu_monitor 的升级版，增加了搜索、内容详情、评�
 
 - **Python 3.10+**
 - **[Playwright](https://playwright.dev/python/)** — 浏览器自动化 + stealth 反检测
-- **[FastMCP (mcp)](https://github.com/jlowin/fastmcp)** — MCP 协议服务器框架
+- **[FastMCP (mcp)](https://github.com/modelcontextprotocol/python-sdk)** — MCP 协议服务器框架
 - **SQLite** — 本地数据持久化
 
 ## 致谢
+
+本项目基于 [ay/zhihu-mcp](https://github.com/ay/zhihu-mcp)，沿用 MIT 许可和原作者署名。
 
 本项目的开发受到以下开源项目的启发：
 

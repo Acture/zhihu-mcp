@@ -4,7 +4,8 @@ import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Union
+
+from platformdirs import user_state_path
 
 
 @dataclass
@@ -37,7 +38,7 @@ class Config:
     cookies_path: str = "cookies.json"
 
     @classmethod
-    def from_file(cls, path: Union[str, Path]) -> "Config":
+    def from_file(cls, path: str | Path) -> "Config":
         path = Path(path)
         if not path.exists():
             raise FileNotFoundError(f"Config file not found: {path}")
@@ -70,18 +71,41 @@ class Config:
         )
 
 
-def load_config(config_path: Optional[str] = None) -> Config:
-    """Load config from file, env, or defaults."""
-    if config_path:
-        return Config.from_file(config_path)
+def state_dir() -> Path:
+    override = os.environ.get("ZHIHU_MCP_STATE_DIR")
+    path = (
+        Path(override)
+        if override is not None
+        else user_state_path("zhihu-mcp", appauthor=False)
+    )
+    if not path.is_absolute():
+        raise ValueError("ZHIHU_MCP_STATE_DIR must be an absolute directory")
+    return path
 
-    env_config = os.environ.get("ZHIHU_MCP_CONFIG")
-    if env_config and Path(env_config).exists():
-        return Config.from_file(env_config)
 
-    for candidate in ("config.json", "config.yaml"):
-        if Path(candidate).exists():
-            return Config.from_file(candidate)
+def config_file() -> Path:
+    root = state_dir()
+    override = os.environ.get("ZHIHU_MCP_CONFIG")
+    if override:
+        return root / override
+    primary = root / "config.json"
+    legacy = root / "config.yaml"
+    return legacy if not primary.exists() and legacy.exists() else primary
 
-    # Return defaults
-    return Config()
+
+def load_config(config_path: str | Path | None = None) -> Config:
+    """Resolve runtime paths relative to state, even with an external config."""
+    root = state_dir()
+    path = Path(config_path) if config_path else config_file()
+    if config_path or os.environ.get("ZHIHU_MCP_CONFIG") or path.exists():
+        config = Config.from_file(path)
+    else:
+        config = Config()
+    config.cookies_path = str(root / config.cookies_path)
+    config.browser.user_data_dir = str(root / config.browser.user_data_dir)
+    if "HEADLESS" in os.environ:
+        value = os.environ["HEADLESS"].strip().lower()
+        if value not in {"true", "false", "1", "0"}:
+            raise ValueError("HEADLESS must be true, false, 1 or 0")
+        config.browser.headless = value in {"true", "1"}
+    return config
